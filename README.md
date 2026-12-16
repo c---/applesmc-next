@@ -2,6 +2,11 @@
 Patches to the Linux kernel that allow setting battery charge thresholds on
 Intel Apple devices.
 
+On Linux 7 and later, only the applesmc module is built. Keep the kernel's
+own SBS driver enabled. The charge controls attach to BAT0 once it appears.
+The LED threshold is optional and requires the BFCL key. When upgrading,
+remove any older DKMS override of sbs so the kernel driver can load.
+
 This includes a [TLP](https://linrunner.de/en/tlp/tlp.html) script for use with
 that system. The file should be placed at `/usr/share/tlp/bat.d/45-apple`.
 Otherwise the interface can be accessed directly via sysfs:
