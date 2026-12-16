@@ -39,8 +39,12 @@
 #include <linux/err.h>
 #include <linux/bits.h>
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#include <linux/power_supply.h>
+#else
 #include <acpi/battery.h>
 #include <acpi/sbs.h>
+#endif
 
 /* data port used by Apple SMC */
 #define APPLESMC_DATA_PORT	0x300
@@ -1204,7 +1208,7 @@ out:
 	return ret;
 }
 
-/* Create battery resources by hooking ACPI SBS */
+/* Charge thresholds for the internal battery. */
 
 static ssize_t applesmc_percent_show(const char *key, struct device *dev,
 				struct device_attribute *attr, char *sysfsbuf)
@@ -1212,7 +1216,9 @@ static ssize_t applesmc_percent_show(const char *key, struct device *dev,
 	u8 val[1];
 	int ret;
 
+	mutex_lock(&smcreg.mutex);
 	ret = read_smc(APPLESMC_READ_CMD, key, val, sizeof(val));
+	mutex_unlock(&smcreg.mutex);
 	if (ret)
 		return ret;
 
@@ -1281,6 +1287,102 @@ static DEVICE_ATTR_RO(charge_control_start_threshold);
 static DEVICE_ATTR_RW(charge_control_end_threshold);
 static DEVICE_ATTR_RW(charge_control_full_threshold);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+static struct attribute *threshold_attrs[] = {
+	&dev_attr_charge_control_start_threshold.attr,
+	&dev_attr_charge_control_end_threshold.attr,
+	&dev_attr_charge_control_full_threshold.attr,
+	NULL
+};
+
+static const struct attribute_group threshold_group = {
+	.attrs = threshold_attrs,
+};
+
+/* Class callbacks are serialized. Only remove files we created. */
+static struct device *threshold_dev;
+
+static int applesmc_battery_add(struct device *dev)
+{
+	int ret;
+
+	if (strcmp(dev_name(dev), "BAT0") || threshold_dev)
+		return 0;
+
+	ret = sysfs_create_group(&dev->kobj, &threshold_group);
+	if (ret)
+		dev_warn(dev, "cannot add SMC charge thresholds (%d)\n", ret);
+	else
+		threshold_dev = dev;
+	return ret;
+}
+
+static void applesmc_battery_remove(struct device *dev)
+{
+	if (dev == threshold_dev) {
+		sysfs_remove_group(&dev->kobj, &threshold_group);
+		threshold_dev = NULL;
+	}
+}
+
+static struct class_interface battery_interface = {
+	.add_dev = applesmc_battery_add,
+	.remove_dev = applesmc_battery_remove,
+};
+
+static void applesmc_attach_battery(struct work_struct *work);
+static DECLARE_DELAYED_WORK(battery_work, applesmc_attach_battery);
+
+static void applesmc_attach_battery(struct work_struct *work)
+{
+	struct power_supply *psy;
+	int ret;
+
+	/* SBS may probe after applesmc. The class interface replays existing
+	 * devices and handles subsequent removals and registrations.
+	 */
+	psy = power_supply_get_by_name("BAT0");
+	if (!psy) {
+		schedule_delayed_work(&battery_work, 5 * HZ);
+		return;
+	}
+	battery_interface.class = psy->dev.class;
+	ret = class_interface_register(&battery_interface);
+	power_supply_put(psy);
+	if (ret) {
+		battery_interface.class = NULL;
+		pr_warn("cannot monitor power supplies (%d)\n", ret);
+	}
+}
+
+static void applesmc_battery_init(void)
+{
+	u8 value;
+	int ret;
+
+	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
+	    !str_has_prefix(dmi_get_system_info(DMI_PRODUCT_NAME), "MacBook"))
+		return;
+
+	mutex_lock(&smcreg.mutex);
+	ret = read_smc(APPLESMC_READ_CMD, CHARGE_END_KEY, &value, 1);
+	if (!ret && read_smc(APPLESMC_READ_CMD, CHARGE_FULL_KEY, &value, 1))
+		threshold_attrs[2] = NULL;
+	mutex_unlock(&smcreg.mutex);
+	if (ret) {
+		pr_warn("BCLM unavailable (%d), skipping charge thresholds\n", ret);
+		return;
+	}
+	applesmc_attach_battery(NULL);
+}
+
+static void applesmc_battery_exit(void)
+{
+	cancel_delayed_work_sync(&battery_work);
+	if (battery_interface.class)
+		class_interface_unregister(&battery_interface);
+}
+#else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,0)
 static int applesmc_battery_add(struct power_supply *battery, struct acpi_battery_hook* hook)
 #else
@@ -1345,6 +1447,7 @@ static void applesmc_battery_exit(void)
 {
 	sbs_hook_unregister(&battery_hook);
 }
+#endif
 
 /* Create accelerometer resources */
 static int applesmc_create_accelerometer(void)
